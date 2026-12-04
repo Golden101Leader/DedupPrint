@@ -1,0 +1,24 @@
+[package]
+name = "DedupPrint"
+version = "1.0.0-beta.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight, security-hardened local Windows print deduplication gateway for network and Windows printers"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
