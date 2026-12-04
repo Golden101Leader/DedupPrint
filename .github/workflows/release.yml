@@ -1,4 +1,4 @@
-name: Build & Release Windows x64
+﻿name: Build & Release Windows x64
 
 on:
   push:
@@ -14,7 +14,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        shell: pwsh
+        run: |
+          git clone --branch ${{ github.ref_name }} --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
       - name: Install Rust GNU toolchain
         uses: dtolnay/rust-toolchain@stable
