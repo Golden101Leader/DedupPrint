@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod drivers;
 mod fingerprint;
 mod gate;
 mod integrity;
@@ -11,6 +12,7 @@ mod spooler;
 mod transport;
 mod tray;
 mod webui;
+mod xlsx;
 
 use std::sync::Arc;
 

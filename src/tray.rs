@@ -27,9 +27,13 @@ pub fn open_panel(port: u16) {
         }
         let _ = Command::new("explorer.exe").arg(&url).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = url;
+        let _ = Command::new("open").arg(&url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(&url).spawn();
     }
 }
 
@@ -39,8 +43,17 @@ pub fn notify(title: &str, msg: &str) {
     }
     #[cfg(windows)]
     win_tray::show_balloon(title, msg);
-    #[cfg(not(windows))]
-    let _ = (title, msg);
+    #[cfg(target_os = "macos")]
+    {
+        let esc_t = title.replace('"', "'");
+        let esc_m = msg.replace('"', "'");
+        let script = format!("display notification \"{}\" with title \"{}\"", esc_m, esc_t);
+        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send").args([title, msg]).spawn();
+    }
 }
 
 #[cfg(windows)]

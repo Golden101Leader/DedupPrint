@@ -1,4 +1,4 @@
-# 🛡 DedupPrint (v1.0.0)
+# 🛡 DedupPrint
 
 [English](#english) | [العربية](#العربية)
 
@@ -6,25 +6,27 @@
 
 ## English
 
-**DedupPrint** is a lightweight, security-hardened local Windows print deduplication gateway written in **Native Rust (x64)**.  
-It prevents accidental duplicate printouts across gyms, clinics, offices, and multi-branch centers — compatible with any Windows network printer (**RAW 9100 / LPR 515 / IPP 631 / Windows Spooler**), including **InBody / Lookin'Body120** report printers.
+**DedupPrint** is a lightweight, security-hardened local print deduplication gateway written in **Native Rust** for **Windows, Linux, and macOS**.  
+It prevents accidental duplicate printouts across gyms, clinics, offices, and multi-branch centers — compatible with any network printer (**RAW 9100 / LPR 515 / IPP 631 / OS Spooler**), including **InBody / Lookin'Body120** report printers.
 
 ### Key Features
-- **Multi-Virtual-Printer Routing:** Create up to 20 independent local virtual printers (`127.0.0.1:9100`, `9101`, ...) routing to separate target printers.
-- **Smart Deduplication:** Content fingerprinting with configurable cooldown windows to block accidental repeat prints and track sheets saved.
-- **Tamper-Evident Security:** `settings.json` and `locks.json` are sealed with Windows **DPAPI + HMAC-SHA256**. Unauthorized manual edits automatically trigger a factory reset instead of bypassing password protection.
-- **Hardened Local Web UI:** Loopback-only (`127.0.0.1`), PBKDF2-SHA256 (200,000 iterations) admin password, strict `Host` validation, `X-CSRF-Token`, `HttpOnly; SameSite=Strict` cookies, and `CSP` headers.
-- **Full Arabic & English Support:** Instant AR/EN switching across the UI, live SNMP printer statuses, and event logs.
-- **Optional Windows Auto-Start:** One-click Windows Task Scheduler setup (`DedupPrint_AutoStart`) for all users at logon.
+- **Cross-Platform (Windows / Linux / macOS):** Native Windows Spooler + silent UAC self-elevation (zero console flash), plus native CUPS (`lpadmin`) support on Linux and macOS.
+- **Anti-Bypass Direct Printer Shield:** Hide direct OS printer queues in one click (keeping drivers safely installed) so staff can only print through DedupPrint, with one-click restore anytime.
+- **Driver Vault:** Pick directly from installed OS drivers (auto-filtered from Windows virtual printers) or upload official vendor drivers (`.inf`, `.zip`, `.ppd`) into the built-in Driver Vault.
+- **Multi-Virtual-Printer Routing + Per-Gate Cooldown:** Run up to 20 independent local virtual printers (`127.0.0.1:9100`, `9101`, ...), each with its own cooldown, B&W/Color type, per-document **Unlock**, and one-click **Apply to All** control.
+- **Analytics, Savings & Native Excel (`.xlsx`) Reports:** Dedicated tab tracking printed sheets, duplicates blocked, separate **B&W vs. Color** sheet costs, custom Unicode currency, Overall/Per-Printer SVG charts, daily calendar export modal, and styled multi-sheet **Excel (`.xlsx`)** exports (zero external dependencies) with an interactive **Search & Filter** sheet for Event Logs.
+- **Fast, Multi-Threaded Local UI & Tamper-Evident Security:** Multi-threaded loopback-only Web UI (`127.0.0.1`) with background OS cache warm-up, `settings.json` & `locks.json` sealed with **Windows DPAPI + HMAC-SHA256**, `PBKDF2-SHA256` (200k), strict `Host`, `X-CSRF-Token`, and `CSP`.
+- **Full Arabic (RTL) & English (LTR) Localization:** Instant switching across all 4 tabs, SNMP statuses, event logs, and exported Excel workbooks.
 
-### Quick Start
-1. Download `DedupPrint.exe` from the **Releases** page (or build from source using `build.bat` / `cargo build --release`).
-2. Run `DedupPrint.exe` and create your admin password (minimum 8 characters).
-3. Select a **Driver Source** printer and click **Install / Update Virtual Printer**.
-4. Enter your target **Printer IP**, click **Save All Settings**, and point your apps to print to **DedupPrint**.
+### Interface Preview
 
-### Data & Factory Reset
-Settings are stored in `%LOCALAPPDATA%\DedupPrint`. If you forget the admin password, delete that folder and restart the app to perform a clean factory reset.
+| Control Panel | Drivers & Anti-Bypass |
+| :---: | :---: |
+| ![Control Panel](docs/screenshots/01_control_panel.jpg) | ![Drivers & Anti-Bypass](docs/screenshots/02_drivers_anti_bypass.jpg) |
+
+| Analytics & Savings | Event Logs |
+| :---: | :---: |
+| ![Analytics & Savings](docs/screenshots/03_analytics_savings.jpg) | ![Event Logs](docs/screenshots/04_event_logs.jpg) |
 
 ### License
 Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
@@ -33,25 +35,17 @@ Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
 
 ## العربية
 
-**DedupPrint** هي بوابة طباعة محلية خفيفة ومؤمّنة لنظام ويندوز مكتوبة بلغة **Rust (x64)**، مصممة لمنع تكرار الطباعة بالخطأ وتوفير الورق والحبر في الجيمات، العيادات، والمكاتب.  
-تعمل مع أي طابعة شبكة على ويندوز (**RAW 9100 / LPR 515 / IPP 631 / طابعات ويندوز**)، بما في ذلك طابعات تقارير **InBody / Lookin'Body120**.
+**DedupPrint** هي بوابة طباعة محلية خفيفة ومؤمّنة مكتوبة بلغة **Rust** لأنظمة **Windows وLinux وmacOS**، مصممة لمنع تكرار الطباعة بالخطأ وتوفير الورق والحبر في الجيمات، العيادات، والمكاتب.  
+تعمل مع أي طابعة شبكة (**RAW 9100 / LPR 515 / IPP 631 / طابعات النظام**)، بما في ذلك طابعات تقارير **InBody / Lookin'Body120**.
 
 ### أهم المميزات
-- **دعم عدة طابعات وهمية:** إنشاء حتى 20 طابعة وهمية مستقلة (`127.0.0.1:9100`، `9101`...) وتوجيه كل واحدة إلى طابعة حقيقية مختلفة.
-- **منع التكرار الذكي:** فحص بصمة محتوى الورقة مع فترة حظر قابلة للتخصيص لمنع الطباعة المكررة وحساب عدد الأوراق التي تم توفيرها.
-- **حماية ضد التلاعب:** ملفات الإعدادات والأقفال (`settings.json` و`locks.json`) محمية بـ **Windows DPAPI + HMAC-SHA256**؛ وأي تعديل يدوي غير مصرح به يمسح الإعدادات ويعيد ضبط المصنع بدل تجاوز كلمة المرور.
-- **واجهة تحكم محلية مؤمّنة:** تعمل محليًا فقط على `127.0.0.1` بكلمة مرور مشفّرة (`PBKDF2-SHA256` بـ 200,000 دورة)، وحماية `CSRF` و`Host` و`CSP`.
-- **دعم كامل للعربية والإنجليزية:** تبديل فوري للغة في الواجهة، حالة الطابعة (SNMP)، وسجل الأحداث بالكامل.
-- **تشغيل تلقائي اختياري:** تثبيت بضغطة واحدة في جدولة مهام ويندوز (`DedupPrint_AutoStart`) للعمل لجميع المستخدمين عند تسجيل الدخول.
-
-### البدء السريع
-1. حمّل `DedupPrint.exe` من صفحة **Releases** (أو ابنِ المشروع من الكود عبر `build.bat` أو `cargo build --release`).
-2. شغّل `DedupPrint.exe` وأنشئ كلمة مرور للمدير (8 أحرف على الأقل).
-3. اختر **الطابعة المصدر للتعريف** واضغط **تثبيت/تهيئة الطابعة الوهمية**.
-4. اكتب **IP الطابعة** المستهدفة، اضغط **حفظ جميع الإعدادات**، واجعل برامجك تطبع على طابعة **DedupPrint**.
-
-### مسار البيانات وإعادة ضبط المصنع
-تُحفظ الإعدادات داخل مجلد `%LOCALAPPDATA%\DedupPrint`. في حال نسيان كلمة المرور، احذف هذا المجلد وأعد تشغيل البرنامج للبدء من جديد.
+- **دعم متعدد المنصات (Windows / Linux / macOS):** دعم كامل لويندوز بدون أي ومضة موجه أوامر، ودعم CUPS (`lpadmin`) على Linux وmacOS.
+- **درع منع الالتفاف (Anti-Bypass):** إخفاء طابور الطابعة المباشرة بضغطة واحدة (مع بقاء التعريف محفوظًا في النظام) لمنع الموظفين من تجاوز البوابة، مع إمكانية الاستعادة الفورية.
+- **مخزن التعريفات (Driver Vault):** الاختيار المباشر من تعريفات النظام المثبّتة (بعد استبعاد الطابعات الوهمية) أو رفع التعريفات الرسمية يدويًا (`.inf` / `.zip` / `.ppd`) وحفظها داخل التطبيق.
+- **طابعات وهمية متعددة + مهلة مستقلة وفك حظر فردي:** حتى 20 طابعة وهمية مستقلة مع مهلة منع تكرار لكل طابعة، تصنيف **أبيض وأسود / ألوان**، زر **فك الحظر** لكل مستند محظور، وزر **تطبيق على الكل**.
+- **التحليلات والتوفير وتقارير Excel الحقيقية (`.xlsx`):** متابعة المطبوع والمحظور، تكلفة منفصلة للورقة **الأبيض والأسود** مقابل **الألوان**، عملة عربية أو إنجليزية مخصصة، رسم بياني عام أو لكل طابعة، تصدير بتقويم يومي إلى ملفات **Excel (`.xlsx`)** منسّقة متعددة الأوراق مع ورقة **بحث وتصنيف** تفاعلية لسجل الأحداث.
+- **واجهة سريعة متعددة الخيوط وأمان محكم ضد التلاعب:** خادم محلي متعدد الخيوط `127.0.0.1` فقط مع تخزين مؤقت ذكي، وحماية **DPAPI + HMAC-SHA256**، و`PBKDF2-SHA256` (200 ألف دورة)، وحماية `CSRF` و`Host` و`CSP`.
+- **دعم كامل للعربية (RTL) والإنجليزية (LTR):** تبديل فوري في جميع التبويبات الـ 4 وسجل الأحداث وحالات SNMP وملفات Excel المصدَّرة.
 
 ### الترخيص
 مرخّص بموجب رخصة **Apache 2.0** — راجع ملف [LICENSE](LICENSE).

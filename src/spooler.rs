@@ -10,6 +10,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
+pub fn run_ps_hidden_pub(script: &str) -> Option<String> { run_ps_hidden(script) }
+
 fn run_ps_hidden(script: &str) -> Option<String> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let enc = B64.encode(&utf16);
@@ -224,6 +227,22 @@ struct InstallTaskReq {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct HidePrinterReq {
+    name: String,
+    out: String,
+    en: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RestorePrinterReq {
+    name: String,
+    driver_name: String,
+    port_name: String,
+    out: String,
+    en: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RemoveTaskReq {
     out: String,
     en: bool,
@@ -280,9 +299,25 @@ pub fn maybe_run_elevated_worker(args: &[String]) -> bool {
             if let Ok(raw) = fs::read_to_string(req_path) {
                 let _ = fs::remove_file(req_path);
                 if let Ok(req) = serde_json::from_str::<RemoveTaskReq>(&raw) {
-                    if valid_temp_out(&req.out) {
-                        exec_remove_task_script(&req);
-                    }
+                    if valid_temp_out(&req.out) { exec_remove_task_script(&req); }
+                }
+            }
+            true
+        }
+        "--elevated-hide-printer" => {
+            if let Ok(raw) = fs::read_to_string(req_path) {
+                let _ = fs::remove_file(req_path);
+                if let Ok(req) = serde_json::from_str::<HidePrinterReq>(&raw) {
+                    if valid_temp_out(&req.out) && !req.name.trim().is_empty() { exec_hide_printer_script(&req); }
+                }
+            }
+            true
+        }
+        "--elevated-restore-printer" => {
+            if let Ok(raw) = fs::read_to_string(req_path) {
+                let _ = fs::remove_file(req_path);
+                if let Ok(req) = serde_json::from_str::<RestorePrinterReq>(&raw) {
+                    if valid_temp_out(&req.out) && !req.name.trim().is_empty() { exec_restore_printer_script(&req); }
                 }
             }
             true
@@ -314,9 +349,22 @@ fn exec_install_printer_script(req: &InstallPrinterReq) {
         "$ErrorActionPreference='Stop'\n\
          $out='{out}'\n\
          try {{\n\
-           $prn = Get-Printer | Where-Object {{ $_.Name -eq '{src}' }} | Select-Object -First 1\n\
-           if (-not $prn -or -not $prn.DriverName) {{ throw '{not_found_msg}' }}\n\
-           $drvName = $prn.DriverName\n\
+           $srcRaw = '{src}'\n\
+           if ($srcRaw.StartsWith('driver:')) {{\n\
+             $drvName = $srcRaw.Substring(7)\n\
+             if (-not (Get-PrinterDriver -Name $drvName -ErrorAction SilentlyContinue)) {{ throw '{not_found_msg}' }}\n\
+           }} elseif ($srcRaw.StartsWith('vault:')) {{\n\
+             $vf = $srcRaw.Substring(6)\n\
+             $vpath = Join-Path (Join-Path $env:LOCALAPPDATA 'DedupPrint\\drivers') $vf\n\
+             if (-not (Test-Path $vpath)) {{ throw '{not_found_msg}' }}\n\
+             if ($vf.ToLower().EndsWith('.inf')) {{ pnputil.exe /add-driver $vpath /install | Out-Null }}\n\
+             $drvObj = Get-PrinterDriver | Select-Object -First 1\n\
+             if (-not $drvObj) {{ throw '{not_found_msg}' }}\n\
+             $drvName = $drvObj.Name\n\
+           }} else {{\n\
+             $prn = Get-Printer | Where-Object {{ $_.Name -eq $srcRaw }} | Select-Object -First 1\n\
+             if ($prn -and $prn.DriverName) {{ $drvName = $prn.DriverName }} elseif (Get-PrinterDriver -Name $srcRaw -ErrorAction SilentlyContinue) {{ $drvName = $srcRaw }} else {{ throw '{not_found_msg}' }}\n\
+           }}\n\
            $port = 'IP_127.0.0.1_{port}'\n\
            if (-not (Get-PrinterPort -Name $port -ErrorAction SilentlyContinue)) {{ Add-PrinterPort -Name $port -PrinterHostAddress '127.0.0.1' -PortNumber {port} }}\n\
            if (-not (Get-Printer -Name '{name}' -ErrorAction SilentlyContinue)) {{ Add-Printer -Name '{name}' -DriverName $drvName -PortName $port }} else {{ Set-Printer -Name '{name}' -DriverName $drvName -PortName $port }}\n\
@@ -458,8 +506,32 @@ pub fn install_virtual_printer(route_id: Option<&str>, gate_name: &str, listen_p
     }
 
     #[cfg(windows)]
-    let _ = win_uac::run_self_elevated("--elevated-install-printer", &reqp);
-    let _ = fs::remove_file(&reqp);
+    {
+        let _ = win_uac::run_self_elevated("--elevated-install-printer", &reqp);
+        let _ = fs::remove_file(&reqp);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(&reqp);
+        let uri = format!("socket://127.0.0.1:{}", listen_port);
+        let mut cmd = Command::new("lpadmin");
+        cmd.args(["-p", target_name, "-v", &uri, "-E"]);
+        if let Some(vf) = src.strip_prefix("vault:") {
+            let vpath = crate::drivers::drivers_dir().join(vf);
+            cmd.args(["-P", &vpath.to_string_lossy()]);
+        } else {
+            cmd.args(["-m", "everywhere"]);
+        }
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        let msg = if ok {
+            if crate::settings::is_en() { format!("OK: CUPS virtual printer ({}) created on {}.", target_name, uri) }
+            else { format!("OK: تم إنشاء طابعة CUPS الوهمية ({}) على {}.", target_name, uri) }
+        } else {
+            if crate::settings::is_en() { "ERROR: lpadmin failed (verify CUPS is running)." }
+            else { "ERROR: فشل أمر lpadmin (تأكد من تشغيل خدمة CUPS)." }.into()
+        };
+        let _ = fs::write(&outp, msg);
+    }
 
     let res = fs::read_to_string(&outp)
         .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
@@ -479,7 +551,31 @@ pub fn install_virtual_printer(route_id: Option<&str>, gate_name: &str, listen_p
 
 static SCHEDULED_TASK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+static TASK_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> = std::sync::OnceLock::new();
+
+pub fn invalidate_task_cache() {
+    if let Some(m) = TASK_CACHE.get() {
+        if let Ok(mut g) = m.lock() { *g = None; }
+    }
+}
+
 pub fn is_scheduled_task_installed() -> bool {
+    let cell = TASK_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cell.lock() {
+        if let Some((ts, val)) = *g {
+            if ts.elapsed() < std::time::Duration::from_secs(60) {
+                return val;
+            }
+        }
+    }
+    let val = is_scheduled_task_installed_uncached();
+    if let Ok(mut g) = cell.lock() {
+        *g = Some((std::time::Instant::now(), val));
+    }
+    val
+}
+
+fn is_scheduled_task_installed_uncached() -> bool {
     SCHEDULED_TASK_INSTALLED.load(Ordering::Relaxed)
 }
 
@@ -500,6 +596,7 @@ pub fn refresh_scheduled_task_status() -> bool {
 /// Installs an optional Windows Scheduled Task (`DedupPrint_AutoStart`) with UAC elevation
 /// via GUI self-elevation (zero console flash).
 pub fn install_scheduled_task() -> String {
+    invalidate_task_cache();
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -551,6 +648,7 @@ pub fn install_scheduled_task() -> String {
 
 /// Removes the Windows Task Scheduler task with UAC elevation via GUI self-elevation (zero console flash).
 pub fn remove_scheduled_task() -> String {
+    invalidate_task_cache();
     let id: u64 = rand::random();
     let outp = std::env::temp_dir().join(format!("dedupprint_taskrm_{:016x}.txt", id));
     let reqp = std::env::temp_dir().join(format!("dedupprint_trmreq_{:016x}.json", id));
@@ -581,4 +679,129 @@ pub fn remove_scheduled_task() -> String {
         &format!("Windows Task Scheduler: {}", res),
     );
     res
+}
+
+fn exec_hide_printer_script(req: &HidePrinterReq) {
+    let outp_str = req.out.replace('\'', "''");
+    let pname = req.name.replace('\'', "''");
+    let ok_msg = if req.en {
+        format!("OK: Direct printer queue ({}) hidden (driver preserved in Windows).", pname)
+    } else {
+        format!("OK: تم إخفاء الطابعة المباشرة ({}) بنجاح مع بقاء التعريف محفوظًا في ويندوز.", pname)
+    };
+    let script = format!(
+        "$ErrorActionPreference='Stop'\n\
+         $out='{out}'\n\
+         try {{\n\
+           Remove-Printer -Name '{name}' -ErrorAction Stop\n\
+           '{ok_msg}' | Out-File $out -Encoding utf8\n\
+         }} catch {{\n\
+           ('ERROR: ' + $_.Exception.Message) | Out-File $out -Encoding utf8\n\
+         }}",
+        out = outp_str, name = pname, ok_msg = ok_msg
+    );
+    let _ = run_ps_hidden(&script);
+}
+
+fn exec_restore_printer_script(req: &RestorePrinterReq) {
+    let outp_str = req.out.replace('\'', "''");
+    let pname = req.name.replace('\'', "''");
+    let dname = req.driver_name.replace('\'', "''");
+    let port = req.port_name.replace('\'', "''");
+    let ok_msg = if req.en {
+        format!("OK: Direct printer queue ({}) restored successfully.", pname)
+    } else {
+        format!("OK: تم استعادة الطابعة المباشرة ({}) بنجاح.", pname)
+    };
+    let script = format!(
+        "$ErrorActionPreference='Stop'\n\
+         $out='{out}'\n\
+         try {{\n\
+           Add-Printer -Name '{name}' -DriverName '{drv}' -PortName '{port}' -ErrorAction Stop\n\
+           '{ok_msg}' | Out-File $out -Encoding utf8\n\
+         }} catch {{\n\
+           ('ERROR: ' + $_.Exception.Message) | Out-File $out -Encoding utf8\n\
+         }}",
+        out = outp_str, name = pname, drv = dname, port = port, ok_msg = ok_msg
+    );
+    let _ = run_ps_hidden(&script);
+}
+
+pub fn remove_os_printer_queue(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        let id: u64 = rand::random();
+        let outp = std::env::temp_dir().join(format!("dedupprint_hide_{:016x}.txt", id));
+        let reqp = std::env::temp_dir().join(format!("dedupprint_hreq_{:016x}.json", id));
+        let req = HidePrinterReq {
+            name: name.to_string(),
+            out: outp.to_string_lossy().to_string(),
+            en: crate::settings::is_en(),
+        };
+        if let Ok(j) = serde_json::to_string(&req) { let _ = fs::write(&reqp, j); }
+        let _ = win_uac::run_self_elevated("--elevated-hide-printer", &reqp);
+        let _ = fs::remove_file(&reqp);
+        let res = fs::read_to_string(&outp)
+            .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
+            .unwrap_or_else(|_| if crate::settings::is_en() { "UAC canceled." } else { "تم إلغاء UAC." }.into());
+        let _ = fs::remove_file(&outp);
+        crate::log::add_bi("GATE", &format!("درع منع التجاوز: {}", res), &format!("Anti-Bypass Shield: {}", res));
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let ok = Command::new("lpadmin").args(["-x", name]).status().map(|s| s.success()).unwrap_or(false);
+        let res = if ok {
+            if crate::settings::is_en() { format!("OK: Hidden CUPS queue ({}).", name) }
+            else { format!("OK: تم إخفاء طابعة CUPS ({}).", name) }
+        } else {
+            if crate::settings::is_en() { "ERROR: lpadmin -x failed (check CUPS permissions)." }
+            else { "ERROR: فشل lpadmin -x (تحقق من صلاحيات CUPS)." }.into()
+        };
+        crate::log::add_bi("GATE", &format!("درع منع التجاوز: {}", res), &format!("Anti-Bypass Shield: {}", res));
+        res
+    }
+}
+
+pub fn restore_os_printer_queue(name: &str, driver_name: &str, port_name: &str) -> String {
+    #[cfg(windows)]
+    {
+        let id: u64 = rand::random();
+        let outp = std::env::temp_dir().join(format!("dedupprint_rest_{:016x}.txt", id));
+        let reqp = std::env::temp_dir().join(format!("dedupprint_rreq_{:016x}.json", id));
+        let req = RestorePrinterReq {
+            name: name.to_string(),
+            driver_name: driver_name.to_string(),
+            port_name: port_name.to_string(),
+            out: outp.to_string_lossy().to_string(),
+            en: crate::settings::is_en(),
+        };
+        if let Ok(j) = serde_json::to_string(&req) { let _ = fs::write(&reqp, j); }
+        let _ = win_uac::run_self_elevated("--elevated-restore-printer", &reqp);
+        let _ = fs::remove_file(&reqp);
+        let res = fs::read_to_string(&outp)
+            .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
+            .unwrap_or_else(|_| if crate::settings::is_en() { "UAC canceled." } else { "تم إلغاء UAC." }.into());
+        let _ = fs::remove_file(&outp);
+        crate::log::add_bi("GATE", &format!("درع منع التجاوز: {}", res), &format!("Anti-Bypass Shield: {}", res));
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = driver_name;
+        let ok = Command::new("lpadmin")
+            .args(["-p", name, "-v", port_name, "-E", "-m", "everywhere"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let res = if ok {
+            if crate::settings::is_en() { format!("OK: Restored CUPS queue ({}).", name) }
+            else { format!("OK: تم استعادة طابعة CUPS ({}).", name) }
+        } else {
+            if crate::settings::is_en() { "ERROR: lpadmin restore failed." }
+            else { "ERROR: فشل استعادة طابعة CUPS." }.into()
+        };
+        crate::log::add_bi("GATE", &format!("درع منع التجاوز: {}", res), &format!("Anti-Bypass Shield: {}", res));
+        res
+    }
 }

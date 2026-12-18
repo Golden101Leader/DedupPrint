@@ -70,20 +70,41 @@ mod win_time {
 #[cfg(not(windows))]
 mod win_time {
     pub fn local_parts() -> (u16, u16, u16, u16, u16, u16, u16) {
-        let secs = std::time::SystemTime::now()
+        let dur = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .unwrap_or_default();
+        let secs = dur.as_secs();
+        let ms = dur.subsec_millis() as u16;
+        let z = (secs / 86400) as i64 + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if mo <= 2 { y + 1 } else { y };
         let h = ((secs / 3600) % 24) as u16;
-        let m = ((secs / 60) % 60) as u16;
+        let mi = ((secs / 60) % 60) as u16;
         let s = (secs % 60) as u16;
-        (1970, 1, 1, h, m, s, 0)
+        (year as u16, mo as u16, d as u16, h, mi, s, ms)
     }
 }
 
 pub fn now_hms() -> String {
     let (_, _, _, h, mi, s, _) = win_time::local_parts();
     format!("{:02}:{:02}:{:02}", h, mi, s)
+}
+
+pub fn current_date() -> String {
+    let (y, mo, d, _, _, _, _) = win_time::local_parts();
+    format!("{:04}-{:02}-{:02}", y, mo, d)
+}
+
+pub fn current_month() -> String {
+    let (y, mo, _, _, _, _, _) = win_time::local_parts();
+    format!("{:04}-{:02}", y, mo)
 }
 
 pub fn now_stamp() -> String {
@@ -169,7 +190,16 @@ pub fn snapshot(source_filter: Option<&str>, query: Option<&str>) -> Vec<LogEntr
         .take(2000)
         .filter_map(|e| {
             if let Some(sf) = source_filter {
-                if !sf.is_empty() && e.source != sf { return None; }
+                if !sf.is_empty() {
+                    let sfu = sf.to_ascii_uppercase();
+                    let esu = e.source.to_ascii_uppercase();
+                    let matched = match sfu.as_str() {
+                        "SNMP" => esu.contains("SNMP"),
+                        "SPOOLER" => esu.contains("SPOOLER"),
+                        _ => esu == sfu,
+                    };
+                    if !matched { return None; }
+                }
             }
             let msg = if en { &e.msg_en } else { &e.msg_ar };
             if !q.is_empty() && !msg.to_lowercase().contains(&q) { return None; }
@@ -182,19 +212,87 @@ pub fn snapshot(source_filter: Option<&str>, query: Option<&str>) -> Vec<LogEntr
         .collect()
 }
 
+pub fn classify_status_detail(msg: &str, en: bool) -> (&'static str, u8) {
+    if msg.starts_with("مرفوض") || msg.starts_with("Blocked") {
+        (if en { "Blocked" } else { "محظور" }, 3)
+    } else if msg.contains("فشل") || msg.contains("انقطاع") || msg.contains("تلاعب") || msg.contains("تنبيه أمني") || msg.contains("Paper Jam") || msg.contains("Offline") || msg.contains("failed") {
+        (if en { "Alert" } else { "تنبيه" }, 4)
+    } else if msg.contains("تم الإرسال") || msg.contains("تمت الطباعة") || msg.contains("Forwarded") || msg.contains("was printed") || msg.contains("Printed") {
+        (if en { "Printed" } else { "مطبوع" }, 1)
+    } else if msg.contains("بنجاح") || msg.contains("successfully") {
+        (if en { "Success" } else { "ناجح" }, 2)
+    } else if en {
+        ("Info", 0)
+    } else {
+        ("معلومة", 0)
+    }
+}
+
+fn classify_status(msg: &str, en: bool) -> &'static str {
+    classify_status_detail(msg, en).0
+}
+
+pub fn export_xlsx(source_filter: Option<&str>, query: Option<&str>) -> Vec<u8> {
+    let mut list = snapshot(source_filter, query);
+    list.reverse();
+    let en = crate::settings::is_en();
+    let rows: Vec<crate::xlsx::LogXlsxRow> = list
+        .into_iter()
+        .map(|e| {
+            let clean = e.message
+                .replace("OK: ", "")
+                .replace("\r\n", " | ")
+                .replace('\n', " | ")
+                .replace('\r', " ");
+            let (st_lbl, kind) = classify_status_detail(&clean, en);
+            crate::xlsx::LogXlsxRow {
+                time: e.time,
+                source: e.source,
+                status: st_lbl.to_string(),
+                status_kind: kind,
+                message: clean,
+            }
+        })
+        .collect();
+    crate::xlsx::build_logs_xlsx(en, &rows)
+}
+
 pub fn export_text(csv: bool, source_filter: Option<&str>, query: Option<&str>) -> String {
     let mut list = snapshot(source_filter, query);
     list.reverse();
+    let en = crate::settings::is_en();
     let mut out = String::from("\u{FEFF}");
     if csv {
-        out.push_str("Time,Source,Message\r\n");
+        out.push_str("sep=,\r\n");
+        if en {
+            out.push_str("Time,Source,Status,Message\r\n");
+        } else {
+            out.push_str("الوقت,المصدر,الحالة,الرسالة\r\n");
+        }
         for e in list {
-            let esc = e.message.replace('"', "\"\"");
-            out.push_str(&format!("{},{},\"{}\"\r\n", e.time, e.source, esc));
+            let st = classify_status(&e.message, en);
+            let flat = e.message
+                .replace("OK: ", "")
+                .replace("\r\n", " | ")
+                .replace('\n', " | ")
+                .replace('\r', " ");
+            let esc = flat.replace('"', "\"\"");
+            out.push_str(&format!("{},{},\"{}\",\"{}\"\r\n", e.time, e.source, st, esc));
         }
     } else {
+        if en {
+            out.push_str("==================== DedupPrint Event Logs ====================\r\n");
+            out.push_str(&format!("Total Entries: {}\r\n", list.len()));
+            out.push_str("===============================================================\r\n\r\n");
+        } else {
+            out.push_str("==================== سجل أحداث DedupPrint ====================\r\n");
+            out.push_str(&format!("إجمالي السجلات: {}\r\n", list.len()));
+            out.push_str("==============================================================\r\n\r\n");
+        }
         for e in list {
-            out.push_str(&format!("{}\t[{}]\t{}\r\n", e.time, e.source, e.message));
+            let st = classify_status(&e.message, en);
+            let clean = e.message.replace("OK: ", "").replace("\r\n", " | ").replace('\n', " | ");
+            out.push_str(&format!("{} | {:<12} | [{}] {}\r\n", e.time, e.source, st, clean));
         }
     }
     out

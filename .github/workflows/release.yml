@@ -1,4 +1,4 @@
-name: Build & Release Windows x64
+name: Build & Release (Windows / Linux / macOS)
 
 on:
   push:
@@ -26,26 +26,87 @@ jobs:
       - name: Build release binary
         run: cargo +stable-x86_64-pc-windows-gnu build --release
 
-      - name: Compute SHA-256 checksum
+      - name: Package & SHA-256
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 target\release\DedupPrint.exe).Hash
-          "$hash  DedupPrint.exe" | Out-File -Encoding ascii DedupPrint.exe.sha256
-          Write-Output "SHA256: $hash"
+          Copy-Item target\release\DedupPrint.exe DedupPrint-windows-x64.exe
+          $hash = (Get-FileHash -Algorithm SHA256 DedupPrint-windows-x64.exe).Hash
+          "$hash  DedupPrint-windows-x64.exe" | Out-File -Encoding ascii DedupPrint-windows-x64.exe.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DedupPrint-Windows-x64
+          name: DedupPrint-windows-x64
           path: |
-            target/release/DedupPrint.exe
-            DedupPrint.exe.sha256
+            DedupPrint-windows-x64.exe
+            DedupPrint-windows-x64.exe.sha256
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        run: |
+          git clone --branch ${{ github.ref_name }} --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package & SHA-256
+        run: |
+          cp target/release/DedupPrint DedupPrint-linux-x64
+          sha256sum DedupPrint-linux-x64 > DedupPrint-linux-x64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DedupPrint-linux-x64
+          path: |
+            DedupPrint-linux-x64
+            DedupPrint-linux-x64.sha256
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        run: |
+          git clone --branch ${{ github.ref_name }} --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package & SHA-256
+        run: |
+          cp target/release/DedupPrint DedupPrint-macos-arm64
+          shasum -a 256 DedupPrint-macos-arm64 > DedupPrint-macos-arm64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DedupPrint-macos-arm64
+          path: |
+            DedupPrint-macos-arm64
+            DedupPrint-macos-arm64.sha256
+
+  publish-release:
+    needs: [build-windows, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            target/release/DedupPrint.exe
-            DedupPrint.exe.sha256
+          files: release-assets/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'beta') }}

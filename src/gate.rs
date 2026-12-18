@@ -33,6 +33,7 @@ pub struct RecentJobInfo {
     pub label: String,
     pub size_kb: String,
     pub sha_key: String,
+    pub is_locked: bool,
 }
 
 struct GateState {
@@ -117,14 +118,17 @@ impl GateServer {
     }
 
     pub fn recent_jobs_info(&self) -> Vec<RecentJobInfo> {
+        let now = now_epoch();
         let cool = (crate::settings::get().cooldown_minutes.max(1) as u64) * 60;
-        let cutoff = now_epoch().saturating_sub(cool);
+        let cutoff = now.saturating_sub(cool);
         let mut st = self.state.lock().unwrap();
+        st.locks.retain(|_, &mut exp| exp > now);
         st.recent.retain(|r| r.epoch_secs >= cutoff);
         st.recent.iter().map(|r| RecentJobInfo {
             time: r.time_str.clone(),
             label: format!("[{}] {}", r.route_name, r.label),
             size_kb: format!("{:.1}KB", r.size_bytes as f64 / 1024.0),
+            is_locked: st.locks.get(&r.sha_key).map(|&exp| exp > now).unwrap_or(false),
             sha_key: r.sha_key.clone(),
         }).collect()
     }
@@ -385,7 +389,7 @@ impl GateServer {
         if !snap.dedup_enabled {
             let (ok, msg) = send_to_route(&data, &route);
             if ok {
-                crate::settings::increment_stat(true);
+                crate::settings::record_monthly_stat(&route.id, &route.gate_queue_name, true);
                 self.remember_job(&route, data, label.clone(), sha_key);
                 crate::log::add_bi("GATE", &format!("{} تم الإرسال إلى {} | {} | {} | منع التكرار متوقف", rtag, route.target_label_lang(false), label, size), &format!("{} Forwarded to {} | {} | {} | Dedup OFF", rtag, route.target_label_lang(true), label, size));
             } else {
@@ -395,7 +399,7 @@ impl GateServer {
             return;
         }
 
-        let cool_secs = (snap.cooldown_minutes.max(1) as u64) * 60;
+        let cool_secs = (route.effective_cooldown(snap.cooldown_minutes).max(1) as u64) * 60;
         let remain: Option<u64> = {
             let now = now_epoch();
             let mut st = self.state.lock().unwrap();
@@ -411,7 +415,7 @@ impl GateServer {
         };
 
         if let Some(r) = remain {
-            crate::settings::increment_stat(false);
+            crate::settings::record_monthly_stat(&route.id, &route.gate_queue_name, false);
             crate::log::add_bi("GATE", &format!("مرفوض - تكرار | {} | {} | {} | متبقي لفك الحظر {:02}:{:02}", rtag, label, size, r / 60, r % 60), &format!("Blocked - Duplicate | {} | {} | {} | remaining {:02}:{:02}", rtag, label, size, r / 60, r % 60));
             if crate::settings::is_en() { crate::tray::notify("Duplicate Print Blocked", &format!("{} {} — remaining {:02}:{:02}", rtag, label, r / 60, r % 60)); } else { crate::tray::notify("تم منع طباعة مكررة", &format!("{} {} — متبقي {:02}:{:02}", rtag, label, r / 60, r % 60)); }
             return;
@@ -426,7 +430,7 @@ impl GateServer {
             }
         }
         if ok {
-            crate::settings::increment_stat(true);
+            crate::settings::record_monthly_stat(&route.id, &route.gate_queue_name, true);
             self.remember_job(&route, data, label.clone(), sha_key);
             self.persist_locks_outside_lock();
             crate::log::add_bi("GATE", &format!("{} تم الإرسال إلى {} | {} | {}", rtag, route.target_label_lang(false), label, size), &format!("{} Forwarded to {} | {} | {}", rtag, route.target_label_lang(true), label, size));
@@ -446,6 +450,33 @@ impl GateServer {
         };
         self.persist_locks_outside_lock();
         crate::log::add_bi("GATE", &format!("فك الحظر الاستثنائي: تم مسح {} قفل", n), &format!("Cleared {} active lock(s).", n));
+    }
+
+    pub fn unlock_job(&self, sha_key: &str) -> String {
+        let key = sha_key.trim();
+        let removed = {
+            let mut st = self.state.lock().unwrap();
+            st.pending.remove(key);
+            st.locks.remove(key).is_some()
+        };
+        if removed {
+            self.persist_locks_outside_lock();
+            let short_k = &key[..key.len().min(8)];
+            crate::log::add_bi(
+                "GATE",
+                &format!("تم فك الحظر عن المستند ({}) بنجاح.", short_k),
+                &format!("Unlocked single document ({}).", short_k),
+            );
+            if crate::settings::is_en() {
+                "Document unlocked — it can now be printed again.".into()
+            } else {
+                "تم فك الحظر عن هذا المستند — يمكنك طباعته الآن.".into()
+            }
+        } else if crate::settings::is_en() {
+            "This document is not currently locked.".into()
+        } else {
+            "هذا المستند غير محظور حالياً.".into()
+        }
     }
 
     pub fn reprint_job(&self, sha_key: &str) -> String {

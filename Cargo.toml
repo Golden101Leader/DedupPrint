@@ -1,9 +1,9 @@
 [package]
 name = "DedupPrint"
-version = "1.0.0"
+version = "1.1.0-beta.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "Lightweight, security-hardened local Windows print deduplication gateway for network and Windows printers"
+description = "Cross-platform, security-hardened local print deduplication gateway for Windows, Linux, and macOS"
 
 [dependencies]
 base64 = "0.22"

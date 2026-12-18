@@ -29,6 +29,8 @@ pub struct PrinterRoute {
     pub fallback_enabled: bool,
     pub windows_printer_name: String,
     pub snmp_community: String,
+    pub cooldown_minutes: u32,
+    pub is_color: bool,
 }
 
 impl Default for PrinterRoute {
@@ -50,6 +52,8 @@ impl Default for PrinterRoute {
             fallback_enabled: false,
             windows_printer_name: String::new(),
             snmp_community: "public".to_string(),
+            cooldown_minutes: 0,
+            is_color: false,
         }
     }
 }
@@ -57,6 +61,10 @@ impl Default for PrinterRoute {
 impl PrinterRoute {
     pub fn use_windows_printer(&self) -> bool {
         self.target_mode == "Windows"
+    }
+
+    pub fn effective_cooldown(&self, global_mins: u32) -> u32 {
+        if self.cooldown_minutes > 0 { self.cooldown_minutes } else { global_mins }
     }
 
     pub fn active_ip_port(&self) -> u16 {
@@ -96,6 +104,35 @@ impl PrinterRoute {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HiddenPrinterBackup {
+    pub name: String,
+    pub driver_name: String,
+    pub port_name: String,
+    pub device_uri: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MonthlyStat {
+    pub month: String,     // YYYY-MM
+    pub gate_id: String,
+    pub gate_name: String,
+    pub printed: u64,
+    pub blocked: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DailyStat {
+    pub date: String,      // YYYY-MM-DD
+    pub gate_id: String,
+    pub gate_name: String,
+    pub printed: u64,
+    pub blocked: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -129,6 +166,13 @@ pub struct AppSettings {
     pub lang: String,
     pub total_printed: u64,
     pub total_blocked: u64,
+    pub cost_per_sheet: f64,
+    pub cost_per_sheet_color: f64,
+    pub currency: String,
+    pub last_export_name: String,
+    pub hidden_printers: Vec<HiddenPrinterBackup>,
+    pub monthly_stats: Vec<MonthlyStat>,
+    pub daily_stats: Vec<DailyStat>,
 }
 
 impl Default for AppSettings {
@@ -163,6 +207,13 @@ impl Default for AppSettings {
             lang: "ar".to_string(),
             total_printed: 0,
             total_blocked: 0,
+            cost_per_sheet: 1.0,
+            cost_per_sheet_color: 5.0,
+            currency: "ج.م".to_string(),
+            last_export_name: "DedupPrint_Analytics".to_string(),
+            hidden_printers: Vec::new(),
+            monthly_stats: Vec::new(),
+            daily_stats: Vec::new(),
         }
     }
 }
@@ -195,6 +246,8 @@ impl AppSettings {
                 } else {
                     self.snmp_community.clone()
                 },
+                cooldown_minutes: 0,
+                is_color: false,
             });
         }
         // Ensure unique non-empty IDs
@@ -255,10 +308,26 @@ fn cfg_lock() -> &'static RwLock<AppSettings> {
 }
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("DedupPrint")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return base.join("DedupPrint");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir());
+        return home.join("Library").join("Application Support").join("DedupPrint");
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("DedupPrint");
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir());
+        home.join(".config").join("DedupPrint")
+    }
 }
 
 fn settings_file() -> PathBuf {
@@ -279,12 +348,46 @@ pub fn clear_tamper_flag() {
     TAMPER_DETECTED.store(false, Ordering::Relaxed);
 }
 
-pub fn increment_stat(printed: bool) {
+pub fn record_monthly_stat(gate_id: &str, gate_name: &str, printed: bool) {
+    let month = crate::log::current_month();
+    let today = crate::log::current_date();
     let mut s = get();
-    if printed {
-        s.total_printed = s.total_printed.saturating_add(1);
+    let (pd, bd) = if printed { (1u64, 0u64) } else { (0u64, 1u64) };
+    s.total_printed = s.total_printed.saturating_add(pd);
+    s.total_blocked = s.total_blocked.saturating_add(bd);
+    if let Some(m) = s.monthly_stats.iter_mut().find(|x| x.month == month && x.gate_id == gate_id) {
+        m.gate_name = gate_name.to_string();
+        m.printed = m.printed.saturating_add(pd);
+        m.blocked = m.blocked.saturating_add(bd);
     } else {
-        s.total_blocked = s.total_blocked.saturating_add(1);
+        s.monthly_stats.push(MonthlyStat {
+            month,
+            gate_id: gate_id.to_string(),
+            gate_name: gate_name.to_string(),
+            printed: pd,
+            blocked: bd,
+        });
+        if s.monthly_stats.len() > 240 {
+            let drain_n = s.monthly_stats.len() - 240;
+            s.monthly_stats.drain(0..drain_n);
+        }
+    }
+    if let Some(d) = s.daily_stats.iter_mut().find(|x| x.date == today && x.gate_id == gate_id) {
+        d.gate_name = gate_name.to_string();
+        d.printed = d.printed.saturating_add(pd);
+        d.blocked = d.blocked.saturating_add(bd);
+    } else {
+        s.daily_stats.push(DailyStat {
+            date: today,
+            gate_id: gate_id.to_string(),
+            gate_name: gate_name.to_string(),
+            printed: pd,
+            blocked: bd,
+        });
+        if s.daily_stats.len() > 730 {
+            let drain_n = s.daily_stats.len() - 730;
+            s.daily_stats.drain(0..drain_n);
+        }
     }
     set_and_save(s);
 }
@@ -333,6 +436,14 @@ pub fn load() {
                 *w = s;
                 return;
             }
+            // Valid HMAC signature, only schema parse failed -> backup without wiping or false tamper alert
+            let _ = fs::copy(&path, path.with_extension("json.bak"));
+            crate::log::add_bi(
+                "GATE",
+                "تعذر قراءة بعض حقول ملف الإعدادات وتم حفظ نسخة احتياطية settings.json.bak.",
+                "Could not parse settings.json schema; saved backup settings.json.bak.",
+            );
+            return;
         }
         crate::integrity::UnsealResult::Tampered => {}
     }
