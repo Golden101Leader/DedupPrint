@@ -1,6 +1,6 @@
 # Security Policy
 
-## Security Architecture (DedupPrint v1 Beta)
+## Security Architecture (DedupPrint v1.0.0)
 - **Loopback-Only Binding:** Admin Web UI and virtual print gates bind strictly to `127.0.0.1`.
 - **Tamper-Evident Configuration (`DPAPI + HMAC-SHA256`):** `settings.json` and `locks.json` in `%LOCALAPPDATA%\DedupPrint` are authenticated with a per-user DPAPI-protected 256-bit key (`seal.key`). Any unauthorized edit wipes both files to factory defaults rather than allowing password bypass.
 - **Strong Authentication:** Admin passwords require a minimum of 8 characters and are hashed with PBKDF2-SHA256 (200,000 iterations, 16-byte random salt, constant-time verification) with exponential lockout after repeated failures.

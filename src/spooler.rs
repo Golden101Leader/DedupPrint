@@ -123,57 +123,193 @@ impl SpoolerGuard {
 
 /// Installs or updates a virtual gate printer on 127.0.0.1:{listen_port} using the driver of a manually chosen installed printer.
 /// Runs via PowerShell -EncodedCommand (zero .ps1 file on disk) with UAC elevation.
-pub fn install_virtual_printer(route_id: Option<&str>, gate_name: &str, listen_port: u16, source_printer: &str) -> String {
-    let target_name = gate_name.trim();
-    if !crate::settings::valid_gate_queue_name(target_name) {
-        return if crate::settings::is_en() { "Invalid virtual printer name (ASCII letters, digits, space, . _ -, max 64 chars)." } else { "اسم الطابعة الوهمية غير صالح (يُسمح بالأحرف الإنجليزية والأرقام والمسافة و . _ - بحد أقصى 64 حرفاً)." }.into();
-    }
-    if listen_port == 0 {
-        return if crate::settings::is_en() { "Invalid local port number." } else { "رقم المنفذ المحلي غير صالح." }.into();
+#[cfg(windows)]
+mod win_uac {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: isize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: isize,
+        lp_id_list: *mut u8,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
     }
 
-    let src = source_printer.trim();
-    if src.is_empty() {
-        return if crate::settings::is_en() { "Please select a Driver Source printer from the list first." } else { "يرجى اختيار الطابعة المصدر من القائمة أولاً لأخذ تعريفها (الدرايفر)." }.into();
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
-    if src.eq_ignore_ascii_case(target_name) {
-        return if crate::settings::is_en() { "Cannot select the virtual printer itself as the driver source." } else { "لا يمكن اختيار الطابعة الوهمية نفسها كطابعة مصدر للتعريف." }.into();
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+        fn CloseHandle(h: isize) -> i32;
     }
 
-    // Persist chosen virtual printer name / port / source onto matching route if present
-    if let Some(rid) = route_id {
-        let mut s = crate::settings::get();
-        s.ensure_routes();
-        if let Some(r) = s.routes.iter_mut().find(|x| x.id == rid) {
-            r.gate_queue_name = target_name.to_string();
-            r.listen_port = listen_port;
-            r.driver_source_printer = src.to_string();
-            crate::settings::set_and_save(s);
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Launches the current GUI binary with UAC elevation (`runas`) and waits for it
+    /// to finish — zero console window or PowerShell flash.
+    pub fn run_self_elevated(flag: &str, req_file: &std::path::Path) -> bool {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p.to_string_lossy().to_string(),
+            Err(_) => return false,
+        };
+        let params_str = format!("{} \"{}\"", flag, req_file.to_string_lossy());
+        let verb = wide("runas");
+        let file = wide(&exe);
+        let params = wide(&params_str);
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: 0,
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: params.as_ptr(),
+            lp_directory: ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: 0,
+            lp_id_list: ptr::null_mut(),
+            lp_class: ptr::null(),
+            hkey_class: 0,
+            dw_hot_key: 0,
+            h_icon_or_monitor: 0,
+            h_process: 0,
+        };
+        unsafe {
+            if ShellExecuteExW(&mut sei) == 0 {
+                return false;
+            }
+            if sei.h_process != 0 {
+                WaitForSingleObject(sei.h_process, 90_000);
+                CloseHandle(sei.h_process);
+            }
+            true
         }
     }
+}
 
-    let id: u64 = rand::random();
-    let outp = std::env::temp_dir().join(format!("dedupprint_res_{:016x}.txt", id));
-    let outp_str = outp.to_string_lossy().replace('\'', "''");
-    let qname = target_name.replace('\'', "''");
-    let src_esc = src.replace('\'', "''");
-    let en = crate::settings::is_en();
-    let not_found_msg = if en {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstallPrinterReq {
+    name: String,
+    port: u16,
+    src: String,
+    out: String,
+    en: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstallTaskReq {
+    exe: String,
+    dir: String,
+    out: String,
+    en: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RemoveTaskReq {
+    out: String,
+    en: bool,
+}
+
+fn valid_temp_out(out: &str) -> bool {
+    let p = std::path::Path::new(out);
+    let tmp = std::env::temp_dir();
+    if p.parent() != Some(tmp.as_path()) {
+        return false;
+    }
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("dedupprint_") && n.ends_with(".txt"))
+        .unwrap_or(false)
+}
+
+/// Runs inside the elevated GUI worker process (`#![windows_subsystem = "windows"]`).
+/// Executes strictly scoped admin tasks using `CREATE_NO_WINDOW` (0ms console flash).
+pub fn maybe_run_elevated_worker(args: &[String]) -> bool {
+    if args.len() < 3 {
+        return false;
+    }
+    let flag = args[1].as_str();
+    let req_path = std::path::Path::new(&args[2]);
+    match flag {
+        "--elevated-install-printer" => {
+            if let Ok(raw) = fs::read_to_string(req_path) {
+                let _ = fs::remove_file(req_path);
+                if let Ok(req) = serde_json::from_str::<InstallPrinterReq>(&raw) {
+                    if valid_temp_out(&req.out)
+                        && crate::settings::valid_gate_queue_name(&req.name)
+                        && req.port >= 1024
+                        && !req.src.trim().is_empty()
+                    {
+                        exec_install_printer_script(&req);
+                    }
+                }
+            }
+            true
+        }
+        "--elevated-install-task" => {
+            if let Ok(raw) = fs::read_to_string(req_path) {
+                let _ = fs::remove_file(req_path);
+                if let Ok(req) = serde_json::from_str::<InstallTaskReq>(&raw) {
+                    if valid_temp_out(&req.out) && !req.exe.trim().is_empty() {
+                        exec_install_task_script(&req);
+                    }
+                }
+            }
+            true
+        }
+        "--elevated-remove-task" => {
+            if let Ok(raw) = fs::read_to_string(req_path) {
+                let _ = fs::remove_file(req_path);
+                if let Ok(req) = serde_json::from_str::<RemoveTaskReq>(&raw) {
+                    if valid_temp_out(&req.out) {
+                        exec_remove_task_script(&req);
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn exec_install_printer_script(req: &InstallPrinterReq) {
+    let outp_str = req.out.replace('\'', "''");
+    let qname = req.name.replace('\'', "''");
+    let src_esc = req.src.replace('\'', "''");
+    let not_found_msg = if req.en {
         format!("Selected printer ({}) was not found or has no driver installed.", src_esc)
     } else {
         format!("لم يُعثر على الطابعة المحددة ({}) أو لا يوجد لها تعريف مثبت.", src_esc)
     };
-    let ok_prefix = if en {
+    let ok_prefix = if req.en {
         format!("OK: Virtual printer ({}) created/updated on port ", qname)
     } else {
         format!("OK: تم إنشاء/تحديث الطابعة الوهمية ({}) على المنفذ ", qname)
     };
-    let ok_mid = if en {
+    let ok_mid = if req.en {
         format!(" using driver from ({}): ", src_esc)
     } else {
         format!(" باستخدام تعريف الطابعة ({}): ", src_esc)
     };
-
     let script = format!(
         "$ErrorActionPreference='Stop'\n\
          $out='{out}'\n\
@@ -194,77 +330,23 @@ pub fn install_virtual_printer(route_id: Option<&str>, gate_name: &str, listen_p
         out = outp_str,
         src = src_esc,
         name = qname,
-        port = listen_port,
+        port = req.port,
         not_found_msg = not_found_msg,
         ok_prefix = ok_prefix,
         ok_mid = ok_mid
     );
-
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let enc = B64.encode(&utf16);
-    let args = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", enc);
-
-    let launch = format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait",
-        args
-    );
-    let _ = run_ps_hidden(&launch);
-
-    let res = fs::read_to_string(&outp)
-        .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
-        .unwrap_or_else(|_| if crate::settings::is_en() { "UAC canceled or setup produced no output." } else { "تم إلغاء UAC أو لم تُنتج عملية التهيئة نتيجة." }.into());
-    let _ = fs::remove_file(&outp);
-    crate::log::add_bi("GATE", &format!("[{}] تهيئة الطابعة الوهمية: {}", target_name, res), &format!("[{}] Virtual printer setup: {}", target_name, res));
-    res
+    let _ = run_ps_hidden(&script);
 }
 
-static TASK_INSTALLED: std::sync::atomic::AtomicBool = AtomicBool::new(false);
-static TASK_CHECKED: std::sync::atomic::AtomicBool = AtomicBool::new(false);
-
-pub fn is_scheduled_task_installed() -> bool {
-    if !TASK_CHECKED.swap(true, Ordering::Relaxed) {
-        refresh_scheduled_task_status();
-    }
-    TASK_INSTALLED.load(Ordering::Relaxed)
-}
-
-pub fn refresh_scheduled_task_status() -> bool {
-    #[cfg(windows)]
-    {
-        let ps = "if (Get-ScheduledTask -TaskName 'DedupPrint_AutoStart' -ErrorAction SilentlyContinue) { 'YES' } else { 'NO' }";
-        let installed = run_ps_hidden(ps).map(|s| s.trim() == "YES").unwrap_or(false);
-        TASK_INSTALLED.store(installed, Ordering::Relaxed);
-        TASK_CHECKED.store(true, Ordering::Relaxed);
-        installed
-    }
-    #[cfg(not(windows))]
-    {
-        TASK_CHECKED.store(true, Ordering::Relaxed);
-        false
-    }
-}
-
-/// Installs a Windows Task Scheduler task (At Logon for all users, 15s delay, no 72h limit, battery-safe, auto-restart on failure).
-pub fn install_scheduled_task() -> String {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => return if crate::settings::is_en() { format!("Could not resolve current executable path: {}", e) } else { format!("تعذر تحديد مسار البرنامج الحالي: {}", e) },
-    };
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let dir_str = exe
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\'', "''"))
-        .unwrap_or_default();
-
-    let id: u64 = rand::random();
-    let outp = std::env::temp_dir().join(format!("dedupprint_task_{:016x}.txt", id));
-    let outp_str = outp.to_string_lossy().replace('\'', "''");
-    let task_ok_msg = if crate::settings::is_en() {
+fn exec_install_task_script(req: &InstallTaskReq) {
+    let outp_str = req.out.replace('\'', "''");
+    let exe_str = req.exe.replace('\'', "''");
+    let dir_str = req.dir.replace('\'', "''");
+    let task_ok_msg = if req.en {
         "OK: Scheduled task (DedupPrint_AutoStart) installed — runs for all users at logon with no time limit and auto-restart."
     } else {
         "OK: تم تثبيت المهمة المجدولة (DedupPrint_AutoStart) بنجاح — تعمل لكل المستخدمين عند تسجيل الدخول بدون حد زمني ومع إعادة تشغيل تلقائي."
     };
-
     let script = format!(
         "$ErrorActionPreference='Stop'\n\
          $out='{out}'\n\
@@ -284,41 +366,21 @@ pub fn install_scheduled_task() -> String {
         dir = dir_str,
         task_ok_msg = task_ok_msg
     );
-
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let enc = B64.encode(&utf16);
-    let args = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", enc);
-    let launch = format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait",
-        args
-    );
-    let _ = run_ps_hidden(&launch);
-
-    let res = fs::read_to_string(&outp)
-        .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
-        .unwrap_or_else(|_| if crate::settings::is_en() { "UAC canceled or task installation produced no output." } else { "تم إلغاء UAC أو لم تُنتج عملية التثبيت نتيجة." }.into());
-    let _ = fs::remove_file(&outp);
-    let _ = refresh_scheduled_task_status();
-    crate::log::add_bi("GATE", &format!("جدولة ويندوز (Task Scheduler): {}", res), &format!("Windows Task Scheduler: {}", res));
-    res
+    let _ = run_ps_hidden(&script);
 }
 
-/// Removes the Windows Task Scheduler task with UAC elevation.
-pub fn remove_scheduled_task() -> String {
-    let id: u64 = rand::random();
-    let outp = std::env::temp_dir().join(format!("dedupprint_taskrm_{:016x}.txt", id));
-    let outp_str = outp.to_string_lossy().replace('\'', "''");
-    let task_rm_ok = if crate::settings::is_en() {
+fn exec_remove_task_script(req: &RemoveTaskReq) {
+    let outp_str = req.out.replace('\'', "''");
+    let task_rm_ok = if req.en {
         "OK: Scheduled task (DedupPrint_AutoStart) removed successfully."
     } else {
         "OK: تم حذف المهمة المجدولة (DedupPrint_AutoStart) بنجاح."
     };
-    let task_rm_none = if crate::settings::is_en() {
+    let task_rm_none = if req.en {
         "OK: Scheduled task does not exist."
     } else {
         "OK: المهمة المجدولة غير موجودة بالفعل."
     };
-
     let script = format!(
         "$ErrorActionPreference='Stop'\n\
          $out='{out}'\n\
@@ -336,21 +398,187 @@ pub fn remove_scheduled_task() -> String {
         task_rm_ok = task_rm_ok,
         task_rm_none = task_rm_none
     );
+    let _ = run_ps_hidden(&script);
+}
 
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let enc = B64.encode(&utf16);
-    let args = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", enc);
-    let launch = format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait",
-        args
-    );
-    let _ = run_ps_hidden(&launch);
+/// Creates or updates a single virtual printer on `IP_127.0.0.1_<listen_port>`
+/// using the driver from `source_printer` (manually chosen by the admin).
+/// Uses GUI self-elevation so no CMD/PowerShell window ever flashes.
+pub fn install_virtual_printer(route_id: Option<&str>, gate_name: &str, listen_port: u16, source_printer: &str) -> String {
+    let target_name = gate_name.trim();
+    if !crate::settings::valid_gate_queue_name(target_name) {
+        return if crate::settings::is_en() {
+            "Invalid virtual printer name (ASCII letters, digits, space, . _ -, max 64 chars)."
+        } else {
+            "اسم الطابعة الوهمية غير صالح (يُسمح بالأحرف الإنجليزية والأرقام والمسافة و . _ - بحد أقصى 64 حرفاً)."
+        }.into();
+    }
+    if listen_port < 1024 {
+        return if crate::settings::is_en() { "Invalid local port number." } else { "رقم المنفذ المحلي غير صالح." }.into();
+    }
+    let src = source_printer.trim();
+    if src.is_empty() {
+        return if crate::settings::is_en() {
+            "Please select a Driver Source printer from the list first."
+        } else {
+            "يرجى اختيار الطابعة المصدر من القائمة أولاً لأخذ تعريفها (الدرايفر)."
+        }.into();
+    }
+    if src.eq_ignore_ascii_case(target_name) {
+        return if crate::settings::is_en() {
+            "Cannot select the virtual printer itself as the driver source."
+        } else {
+            "لا يمكن اختيار الطابعة الوهمية نفسها كطابعة مصدر للتعريف."
+        }.into();
+    }
+
+    if let Some(rid) = route_id {
+        let mut s = crate::settings::get();
+        s.ensure_routes();
+        if let Some(r) = s.routes.iter_mut().find(|x| x.id == rid) {
+            r.gate_queue_name = target_name.to_string();
+            r.listen_port = listen_port;
+            r.driver_source_printer = src.to_string();
+            crate::settings::set_and_save(s);
+        }
+    }
+
+    let id: u64 = rand::random();
+    let outp = std::env::temp_dir().join(format!("dedupprint_res_{:016x}.txt", id));
+    let reqp = std::env::temp_dir().join(format!("dedupprint_req_{:016x}.json", id));
+    let req = InstallPrinterReq {
+        name: target_name.to_string(),
+        port: listen_port,
+        src: src.to_string(),
+        out: outp.to_string_lossy().to_string(),
+        en: crate::settings::is_en(),
+    };
+    if let Ok(json) = serde_json::to_string(&req) {
+        let _ = fs::write(&reqp, json);
+    }
+
+    #[cfg(windows)]
+    let _ = win_uac::run_self_elevated("--elevated-install-printer", &reqp);
+    let _ = fs::remove_file(&reqp);
 
     let res = fs::read_to_string(&outp)
         .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
-        .unwrap_or_else(|_| if crate::settings::is_en() { "UAC canceled or task removal produced no output." } else { "تم إلغاء UAC أو لم تُنتج عملية الحذف نتيجة." }.into());
+        .unwrap_or_else(|_| if crate::settings::is_en() {
+            "UAC canceled or setup produced no output."
+        } else {
+            "تم إلغاء UAC أو لم تُنتج عملية التهيئة نتيجة."
+        }.into());
+    let _ = fs::remove_file(&outp);
+    crate::log::add_bi(
+        "GATE",
+        &format!("[{}] تهيئة الطابعة الوهمية: {}", target_name, res),
+        &format!("[{}] Virtual printer setup: {}", target_name, res),
+    );
+    res
+}
+
+static SCHEDULED_TASK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_scheduled_task_installed() -> bool {
+    SCHEDULED_TASK_INSTALLED.load(Ordering::Relaxed)
+}
+
+pub fn refresh_scheduled_task_status() -> bool {
+    #[cfg(windows)]
+    {
+        let ps = "if (Get-ScheduledTask -TaskName 'DedupPrint_AutoStart' -ErrorAction SilentlyContinue) { 'YES' } else { 'NO' }";
+        let ok = run_ps_hidden(ps)
+            .map(|s| s.trim().eq_ignore_ascii_case("YES"))
+            .unwrap_or(false);
+        SCHEDULED_TASK_INSTALLED.store(ok, Ordering::Relaxed);
+        return ok;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Installs an optional Windows Scheduled Task (`DedupPrint_AutoStart`) with UAC elevation
+/// via GUI self-elevation (zero console flash).
+pub fn install_scheduled_task() -> String {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return if crate::settings::is_en() {
+                format!("Could not resolve current executable path: {}", e)
+            } else {
+                format!("تعذر تحديد مسار البرنامج الحالي: {}", e)
+            };
+        }
+    };
+    let dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
+    let id: u64 = rand::random();
+    let outp = std::env::temp_dir().join(format!("dedupprint_task_{:016x}.txt", id));
+    let reqp = std::env::temp_dir().join(format!("dedupprint_treq_{:016x}.json", id));
+    let req = InstallTaskReq {
+        exe: exe.to_string_lossy().to_string(),
+        dir,
+        out: outp.to_string_lossy().to_string(),
+        en: crate::settings::is_en(),
+    };
+    if let Ok(json) = serde_json::to_string(&req) {
+        let _ = fs::write(&reqp, json);
+    }
+
+    #[cfg(windows)]
+    let _ = win_uac::run_self_elevated("--elevated-install-task", &reqp);
+    let _ = fs::remove_file(&reqp);
+
+    let res = fs::read_to_string(&outp)
+        .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
+        .unwrap_or_else(|_| if crate::settings::is_en() {
+            "UAC canceled or task installation produced no output."
+        } else {
+            "تم إلغاء UAC أو لم تُنتج عملية التثبيت نتيجة."
+        }.into());
     let _ = fs::remove_file(&outp);
     let _ = refresh_scheduled_task_status();
-    crate::log::add_bi("GATE", &format!("إزالة جدولة ويندوز: {}", res), &format!("Removed Windows Task Scheduler: {}", res));
+    crate::log::add_bi(
+        "GATE",
+        &format!("جدولة ويندوز (Task Scheduler): {}", res),
+        &format!("Windows Task Scheduler: {}", res),
+    );
+    res
+}
+
+/// Removes the Windows Task Scheduler task with UAC elevation via GUI self-elevation (zero console flash).
+pub fn remove_scheduled_task() -> String {
+    let id: u64 = rand::random();
+    let outp = std::env::temp_dir().join(format!("dedupprint_taskrm_{:016x}.txt", id));
+    let reqp = std::env::temp_dir().join(format!("dedupprint_trmreq_{:016x}.json", id));
+    let req = RemoveTaskReq {
+        out: outp.to_string_lossy().to_string(),
+        en: crate::settings::is_en(),
+    };
+    if let Ok(json) = serde_json::to_string(&req) {
+        let _ = fs::write(&reqp, json);
+    }
+
+    #[cfg(windows)]
+    let _ = win_uac::run_self_elevated("--elevated-remove-task", &reqp);
+    let _ = fs::remove_file(&reqp);
+
+    let res = fs::read_to_string(&outp)
+        .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
+        .unwrap_or_else(|_| if crate::settings::is_en() {
+            "UAC canceled or task removal produced no output."
+        } else {
+            "تم إلغاء UAC أو لم تُنتج عملية الحذف نتيجة."
+        }.into());
+    let _ = fs::remove_file(&outp);
+    let _ = refresh_scheduled_task_status();
+    crate::log::add_bi(
+        "GATE",
+        &format!("جدولة ويندوز (Task Scheduler): {}", res),
+        &format!("Windows Task Scheduler: {}", res),
+    );
     res
 }

@@ -1,4 +1,4 @@
-# 🛡 DedupPrint (v1 Beta)
+# 🛡 DedupPrint (v1.0.0)
 
 [English](#english) | [العربية](#العربية)
 

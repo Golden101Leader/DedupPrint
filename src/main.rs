@@ -66,6 +66,9 @@ mod single_instance {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if spooler::maybe_run_elevated_worker(&args) {
+        return;
+    }
     let is_tray = args.iter().any(|a| a == "--tray");
 
     #[cfg(windows)]
